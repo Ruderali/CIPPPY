@@ -16,6 +16,7 @@ from .exceptions import (
     RateLimitError,
 )
 from .mixins.db_cache_mixin import DBCacheMixin
+from .mixins.graph_mixin import GraphMixin
 from .mixins.tenant_mixin import TenantMixin
 from .mixins.test_result_mixin import TestResultMixin
 
@@ -53,7 +54,7 @@ def _response_body(response: Optional[requests.Response]) -> Any:
         return response.text or None
 
 
-class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin):
+class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
     """CIPP API Client with modular functionality via mixins."""
 
     def __init__(
