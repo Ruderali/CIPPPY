@@ -65,3 +65,34 @@ class ValidationError(CIPPError):
     """Raised when input validation fails."""
 
     pass
+
+
+class GraphError(APIError):
+    """
+    Microsoft Graph rejected a request made through CIPP's Graph passthrough.
+
+    CIPP reports every Graph failure as HTTP 400 with "Graph Error: <message> - Endpoint: <x>"
+    and drops Graph's own status code, so `graph_message` (CIPP's cleaned-up text) is the only
+    detail available: licensing, permissions, a bad query, a deleted tenant, and so on.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        graph_message: str = "",
+        endpoint: str = "",
+        status_code: Optional[int] = None,
+        response: Optional[Any] = None,
+    ):
+        super().__init__(message, status_code=status_code, response=response)
+        self.graph_message = graph_message
+        self.endpoint = endpoint
+
+
+class GraphThrottledError(GraphError, RateLimitError):
+    """
+    Graph throttling that CIPP gave up on (after its own Retry-After retries).
+
+    Detected from the message text only (CIPP drops the 429), so treat it as best-effort.
+    Also a RateLimitError, so existing rate-limit handling catches it.
+    """

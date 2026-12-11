@@ -1,11 +1,57 @@
 """Microsoft Graph passthrough via CIPP (GET /api/ListGraphRequest)."""
 
 import logging
+import re
+import time
 from typing import Any, Dict, List, Optional, Sequence, Union
 
+from ..exceptions import APIError, GraphError, GraphThrottledError
 from ._params import join_values
 
 logger = logging.getLogger(__name__)
+
+# CIPP's ListGraphRequest wraps every Graph failure as HTTP 400 with this body
+_GRAPH_ERROR = re.compile(
+    r"Graph Error:\s*(?P<msg>.*?)(?:\s+-\s+Endpoint:\s*(?P<ep>.*))?\s*$", re.S
+)
+# CIPP sometimes prefixes its own script location: "Exception at C:\...\X.ps1:189 - <graph msg>"
+_CIPP_LOCATION = re.compile(r"^Exception at \S+?\.ps1:\d+\s+-\s+", re.I)
+# Graph's own throttling wording varies by workload. CIPP drops the 429, so text is all we have.
+_THROTTLED = re.compile(
+    r"too\s*many\s*requests|toomanyrequests|rate\s*limit|throttl|server\s*busy|"
+    r"temporarily\s*unavailable",
+    re.I,
+)
+
+
+def _error_text(body: Any) -> str:
+    if isinstance(body, str):
+        return body
+    if isinstance(body, dict):
+        for key in ("Results", "Error", "error", "message"):
+            value = body.get(key)
+            if isinstance(value, str):
+                return value
+    return ""
+
+
+def as_graph_error(err: APIError) -> Optional[GraphError]:
+    """Turn CIPP's 400 "Graph Error: ..." into GraphError / GraphThrottledError, else None."""
+    if err.status_code != 400:
+        return None
+    m = _GRAPH_ERROR.search(_error_text(err.response))
+    if not m:
+        return None
+    msg = _CIPP_LOCATION.sub("", m.group("msg").strip())
+    endpoint = (m.group("ep") or "").strip()
+    cls = GraphThrottledError if _THROTTLED.search(msg) else GraphError
+    return cls(
+        f"Graph error for {endpoint or 'Graph request'}: {msg}",
+        graph_message=msg,
+        endpoint=endpoint,
+        status_code=400,
+        response=err.response,
+    )
 
 
 class GraphMixin:
@@ -52,8 +98,10 @@ class GraphMixin:
             list: Records (dicts)
 
         Raises:
+            GraphThrottledError: Graph throttling CIPP couldn't get past (after graph_retries)
+            GraphError: Graph rejected the request (licensing, permissions, bad query, ...)
             ForbiddenError: If the API client lacks CIPP.Core.Read
-            APIError: If CIPP or Graph rejects the request
+            APIError: If CIPP itself fails (after the client's normal retries)
 
         Example:
             events = cipp.graph_request(
@@ -81,10 +129,30 @@ class GraphMixin:
         if count is not None:
             params["$count"] = "true" if count else "false"
         logger.debug(f"Graph request {endpoint} for {tenant_filter}")
-        rows = [
-            r
-            for r in self._unwrap(self.get("ListGraphRequest", params=params))
-            if isinstance(r, dict)
-        ]
+        rows = [r for r in self._unwrap(self._graph_get(params)) if isinstance(r, dict)]
         logger.info(f"Graph {endpoint} for {tenant_filter}: {len(rows)} records")
         return rows
+
+    def _graph_get(self, params: Dict[str, Any]) -> Any:
+        """GET ListGraphRequest; map CIPP's wrapped Graph errors, optionally retry throttling."""
+        retries = int(getattr(self, "graph_retries", 0) or 0)
+        attempt = 0
+        while True:
+            try:
+                return self.get("ListGraphRequest", params=params)
+            except GraphError:
+                raise
+            except APIError as e:
+                graph_err = as_graph_error(e)
+                if graph_err is None:
+                    raise
+                if isinstance(graph_err, GraphThrottledError) and attempt < retries:
+                    wait = self._backoff(attempt) if hasattr(self, "_backoff") else 0
+                    logger.warning(
+                        f"Graph throttled for {graph_err.endpoint} via CIPP, retrying in "
+                        f"{wait:.1f}s (graph attempt {attempt + 1}/{retries})"
+                    )
+                    time.sleep(wait)
+                    attempt += 1
+                    continue
+                raise graph_err from e

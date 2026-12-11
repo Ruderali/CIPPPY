@@ -15,3 +15,6 @@ htmlcov/
 
 # Local-only CA reporting sub-project (its own git repo; see reporting/SEPARATION.md)
 reporting/
+
+# SMTP sign-in audit output (contains user/IP data)
+smtp_out/

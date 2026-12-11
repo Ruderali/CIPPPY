@@ -226,3 +226,114 @@ class TestUnwrap:
     )
     def test_unwrap(self, payload, expected):
         assert CIPPClient._unwrap(payload) == expected
+
+
+# ========================================================================
+# RETRIES / BACKOFF
+# ========================================================================
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Record waits instead of sleeping."""
+    waits = []
+    monkeypatch.setattr("cipppy.client.time.sleep", lambda s: waits.append(s))
+    return waits
+
+
+@pytest.fixture
+def slow_client():
+    """Real backoff settings (base 2, no jitter) so waits can be asserted."""
+    return CIPPClient(BASE_URL, TENANT_ID, CLIENT_ID, CLIENT_SECRET, retry_jitter=0)
+
+
+class TestRetries:
+    def test_retry_after_seconds_is_honoured(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(
+            responses.GET, f"{API}/Thing", status=429, headers={"Retry-After": "7"}
+        )
+        activate_responses.add(responses.GET, f"{API}/Thing", json={"ok": True}, status=200)
+        assert slow_client.get("Thing") == {"ok": True}
+        assert sleeps == [7.0]
+
+    def test_retry_after_http_date(self, activate_responses, slow_client, sleeps):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=30), usegmt=True)
+        activate_responses.add(
+            responses.GET, f"{API}/Thing", status=503, headers={"Retry-After": when}
+        )
+        activate_responses.add(responses.GET, f"{API}/Thing", json={"ok": True}, status=200)
+        slow_client.get("Thing")
+        assert 25 <= sleeps[0] <= 30
+
+    def test_retry_after_capped_at_max_backoff(self, activate_responses, sleeps):
+        c = CIPPClient(BASE_URL, TENANT_ID, CLIENT_ID, CLIENT_SECRET, max_backoff=5)
+        activate_responses.add(
+            responses.GET, f"{API}/Thing", status=429, headers={"Retry-After": "3600"}
+        )
+        activate_responses.add(responses.GET, f"{API}/Thing", json={}, status=200)
+        c.get("Thing")
+        assert sleeps == [5]
+
+    def test_exponential_backoff_without_retry_after(self, activate_responses, slow_client, sleeps):
+        for _ in range(3):
+            activate_responses.add(responses.GET, f"{API}/Thing", status=429)
+        activate_responses.add(responses.GET, f"{API}/Thing", json={}, status=200)
+        slow_client.get("Thing")
+        assert sleeps == [1, 2, 4]
+
+    def test_jitter_adds_up_to_fraction(self, slow_client):
+        slow_client.retry_jitter = 0.25
+        waits = [slow_client._backoff(2) for _ in range(50)]
+        assert all(4 <= w <= 5 for w in waits) and len(set(waits)) > 1
+
+    @pytest.mark.parametrize("status", [502, 503, 504])
+    def test_transient_5xx_retried_for_get(self, activate_responses, slow_client, sleeps, status):
+        activate_responses.add(responses.GET, f"{API}/Thing", status=status)
+        activate_responses.add(responses.GET, f"{API}/Thing", json={"ok": 1}, status=200)
+        assert slow_client.get("Thing") == {"ok": 1} and len(sleeps) == 1
+
+    def test_transient_5xx_not_retried_for_post(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(responses.POST, f"{API}/Thing", status=503)
+        with pytest.raises(APIError) as exc:
+            slow_client.post("Thing", {"x": 1})
+        assert exc.value.status_code == 503 and sleeps == []
+
+    def test_429_still_retried_for_post(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(responses.POST, f"{API}/Thing", status=429)
+        activate_responses.add(responses.POST, f"{API}/Thing", json={"ok": 1}, status=200)
+        assert slow_client.post("Thing", {"x": 1}) == {"ok": 1} and sleeps == [1]
+
+    def test_timeout_retried_for_get_then_succeeds(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(responses.GET, f"{API}/Thing", body=requests.ReadTimeout("slow"))
+        activate_responses.add(responses.GET, f"{API}/Thing", json={"ok": 1}, status=200)
+        assert slow_client.get("Thing") == {"ok": 1} and sleeps == [1]
+
+    def test_timeout_not_retried_for_post(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(responses.POST, f"{API}/Thing", body=requests.ReadTimeout("slow"))
+        with pytest.raises(APIError, match="Network error"):
+            slow_client.post("Thing", {"x": 1})
+        assert sleeps == []
+
+    def test_retries_exhausted_reports_count(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(responses.GET, f"{API}/Thing", body=requests.ConnectionError("down"))
+        with pytest.raises(APIError, match="after 3 retries"):
+            slow_client.get("Thing")
+        assert sleeps == [1, 2, 4]
+
+    def test_retry_budget_shared_across_kinds(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(responses.GET, f"{API}/Thing", status=429)
+        activate_responses.add(responses.GET, f"{API}/Thing", status=503)
+        activate_responses.add(responses.GET, f"{API}/Thing", body=requests.ReadTimeout("x"))
+        activate_responses.add(responses.GET, f"{API}/Thing", status=502)
+        with pytest.raises(APIError) as exc:
+            slow_client.get("Thing")
+        assert exc.value.status_code == 502 and len(sleeps) == 3
+
+    def test_genuine_errors_not_retried(self, activate_responses, slow_client, sleeps):
+        activate_responses.add(responses.GET, f"{API}/Thing", body="nope", status=500)
+        with pytest.raises(APIError):
+            slow_client.get("Thing")
+        assert sleeps == []

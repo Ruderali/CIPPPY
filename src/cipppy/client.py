@@ -2,7 +2,10 @@
 
 import logging
 import os
+import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Optional
 
 import requests
@@ -16,6 +19,7 @@ from .exceptions import (
     RateLimitError,
 )
 from .mixins.db_cache_mixin import DBCacheMixin
+from .mixins.domain_mixin import DomainMixin
 from .mixins.graph_mixin import GraphMixin
 from .mixins.tenant_mixin import TenantMixin
 from .mixins.test_result_mixin import TestResultMixin
@@ -23,6 +27,12 @@ from .mixins.test_result_mixin import TestResultMixin
 logger = logging.getLogger(__name__)
 
 TOKEN_URL_TEMPLATE = "https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+
+# Gateway / host-busy responses from the CIPP Function App (cold starts, overload)
+TRANSIENT_STATUSES = (502, 503, 504)
+# Methods safe to repeat after a transient failure: the first attempt may already have
+# been processed, so non-idempotent calls (POST/PATCH/DELETE) are never retried for these
+IDEMPOTENT_METHODS = ("GET", "HEAD")
 
 
 class SecretString:
@@ -54,7 +64,7 @@ def _response_body(response: Optional[requests.Response]) -> Any:
         return response.text or None
 
 
-class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
+class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin, DomainMixin):
     """CIPP API Client with modular functionality via mixins."""
 
     def __init__(
@@ -65,8 +75,11 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
         client_secret: Optional[str] = None,
         token_ttl: int = 3600,
         max_retries: int = 3,
-        retry_backoff_base: int = 2,
+        retry_backoff_base: float = 2,
         timeout: int = 60,
+        max_backoff: float = 60,
+        retry_jitter: float = 0.25,
+        graph_retries: int = 0,
     ):
         """
         Initialize CIPP API client.
@@ -78,9 +91,14 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
             client_id: Application (client) ID from CIPP > Integrations > CIPP-API
             client_secret: Client secret for that application
             token_ttl: Upper bound for access token cache TTL in seconds (default: 3600)
-            max_retries: Number of retries on 429 rate limit responses (default: 3)
+            max_retries: Retries for retryable failures (default: 3):
+                429 on any method; 502/503/504, timeouts and connection errors on GET only
             retry_backoff_base: Base for exponential backoff in seconds (default: 2 -> 1s, 2s, 4s)
             timeout: Per-request timeout in seconds (default: 60; cross-tenant reads can be slow)
+            max_backoff: Upper bound for any single wait, incl. Retry-After (default: 60s)
+            retry_jitter: Random extra wait, as a fraction of the backoff (default: 0.25)
+            graph_retries: Extra retries for Graph throttling reported through CIPP's Graph
+                passthrough (default: 0, since CIPP already retries Graph throttling itself)
 
         Raises:
             ValueError: If any required credential is not provided
@@ -102,6 +120,9 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
         # Retry configuration
         self.max_retries = max_retries
         self.retry_backoff_base = retry_backoff_base
+        self.max_backoff = max_backoff
+        self.retry_jitter = retry_jitter
+        self.graph_retries = graph_retries
 
     @classmethod
     def from_env(cls, prefix: str = "CIPP_", **kwargs) -> "CIPPClient":
@@ -203,6 +224,54 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
         self.cache.clear()
 
     # ========================================================================
+    # RETRY HELPERS
+    # ========================================================================
+
+    def _backoff(self, attempt: int, retry_after: Optional[float] = None) -> float:
+        """Seconds to wait before retry `attempt` (0-based): Retry-After if the server gave
+        one, else exponential backoff plus jitter; always capped at max_backoff."""
+        if retry_after is not None:
+            return max(0.0, min(retry_after, self.max_backoff))
+        base = self.retry_backoff_base**attempt if self.retry_backoff_base else 0.0
+        wait = base * (1 + random.uniform(0, self.retry_jitter)) if base else 0.0
+        return min(wait, self.max_backoff)
+
+    @staticmethod
+    def _retry_after(response: Optional[requests.Response]) -> Optional[float]:
+        """Parse a Retry-After header (delta-seconds or HTTP date). None if absent/invalid."""
+        if response is None:
+            return None
+        value = response.headers.get("Retry-After")
+        if not value:
+            return None
+        try:
+            return float(value)
+        except ValueError:
+            pass
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+    def _sleep_before_retry(
+        self,
+        method: str,
+        endpoint: str,
+        reason: str,
+        attempt: int,
+        retry_after: Optional[float] = None,
+    ) -> None:
+        wait = self._backoff(attempt, retry_after)
+        logger.warning(
+            f"{reason} on {method} {endpoint}, retrying in {wait:.1f}s "
+            f"(attempt {attempt + 1}/{self.max_retries})"
+        )
+        time.sleep(wait)
+
+    # ========================================================================
     # BASE HTTP METHODS
     # ========================================================================
 
@@ -216,7 +285,9 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
         """
         Perform an authenticated request with retry and error mapping.
 
-        - 429: exponential backoff, up to max_retries
+        - 429 (any method): wait Retry-After if given, else exponential backoff + jitter
+        - 502/503/504, timeouts, connection errors (GET only): same backoff
+        - all waits capped at max_backoff; at most max_retries retries in total
         - 401: clear token and retry once (token may have been revoked/rotated)
         - 401/403/404: mapped to typed exceptions
         - other HTTP errors: APIError
@@ -233,6 +304,7 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
         url = f"{self.base_url}/api/{endpoint.lstrip('/')}"
         reauthed = False
         attempt = 0
+        idempotent = method.upper() in IDEMPOTENT_METHODS
 
         while True:
             headers = {"Authorization": f"Bearer {self.get_token()}"}
@@ -256,13 +328,12 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
                 status = e.response.status_code if e.response is not None else None
                 body = _response_body(e.response)
 
-                if status == 429 and attempt < self.max_retries:
-                    wait = self.retry_backoff_base**attempt
-                    logger.warning(
-                        f"Rate limited on {method} {endpoint}, retrying in {wait}s "
-                        f"(attempt {attempt + 1}/{self.max_retries})"
+                retryable = status == 429 or (status in TRANSIENT_STATUSES and idempotent)
+                if retryable and attempt < self.max_retries:
+                    reason = "Rate limited (429)" if status == 429 else f"Transient {status}"
+                    self._sleep_before_retry(
+                        method, endpoint, reason, attempt, self._retry_after(e.response)
                     )
-                    time.sleep(wait)
                     attempt += 1
                     continue
 
@@ -295,11 +366,21 @@ class CIPPClient(TenantMixin, TestResultMixin, DBCacheMixin, GraphMixin):
                         status_code=429,
                         response=body,
                     )
+                retried = f" after {attempt} retries" if attempt else ""
                 raise APIError(
-                    f"{method} request failed for {endpoint}: {e}",
+                    f"{method} request failed for {endpoint}{retried}: {e}",
                     status_code=status,
                     response=body,
                 )
+            except (requests.Timeout, requests.ConnectionError) as e:
+                if idempotent and attempt < self.max_retries:
+                    kind = "Timeout" if isinstance(e, requests.Timeout) else "Connection error"
+                    self._sleep_before_retry(method, endpoint, kind, attempt)
+                    attempt += 1
+                    continue
+                logger.error(f"Request failed for {method} {endpoint}: {e}")
+                retried = f" after {attempt} retries" if attempt else ""
+                raise APIError(f"Network error for {endpoint}{retried}: {e}")
             except requests.RequestException as e:
                 logger.error(f"Request failed for {method} {endpoint}: {e}")
                 raise APIError(f"Network error for {endpoint}: {e}")
